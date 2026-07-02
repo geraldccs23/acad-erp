@@ -1,0 +1,15 @@
+export const ModulesConfig = {
+  dashboard: true,
+  users: true,
+  settings: true,
+  crm: true,
+  accounting: true,
+  inventory: false,
+  purchases: false,
+  sales: false,
+  support: false,
+  payroll: false,
+  restaurant: false,
+  workshop: false,
+  logistics: false,
+} as const;

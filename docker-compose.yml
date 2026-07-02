@@ -1,0 +1,35 @@
+# =============================================================================
+# tdp-erp-core — Docker Compose (VPS TDP)
+# Solo backend + frontend.
+# postgres, redis, minio, caddy son servicios globales existentes.
+# Red externa: tdp_proxy
+# =============================================================================
+
+services:
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    container_name: tdp-erp-core-backend
+    restart: unless-stopped
+    env_file: .env
+    expose:
+      - "3003"
+    networks:
+      - tdp_proxy
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tdp-erp-core-frontend
+    restart: unless-stopped
+    expose:
+      - "80"
+    networks:
+      - tdp_proxy
+
+networks:
+  tdp_proxy:
+    external: true
