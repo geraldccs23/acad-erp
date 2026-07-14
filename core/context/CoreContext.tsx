@@ -1,5 +1,15 @@
 import React, { createContext, useState, useCallback, useMemo } from "react";
 
+export interface Tenant {
+  id: string;
+  name: string;
+  slug: string;
+  rif?: string;
+  tenant_role?: string;
+  is_active?: boolean;
+  created_at?: string;
+}
+
 export interface CoreContextValue {
   user: any;
   userRole: string | null;
@@ -7,6 +17,8 @@ export interface CoreContextValue {
   loading: boolean;
   activeBranch: string | null;
   activeCompany: string | null;
+  tenants: Tenant[];
+  currentTenant: Tenant | null;
   logout: () => void;
   setUser: (user: any) => void;
   setUserRole: (role: string | null) => void;
@@ -14,6 +26,8 @@ export interface CoreContextValue {
   setLoading: (loading: boolean) => void;
   setActiveBranch: (branch: string | null) => void;
   setActiveCompany: (company: string | null) => void;
+  setTenants: (tenants: Tenant[]) => void;
+  setCurrentTenant: (tenant: Tenant | null) => void;
 }
 
 const defaultContext: CoreContextValue = {
@@ -23,6 +37,8 @@ const defaultContext: CoreContextValue = {
   loading: true,
   activeBranch: null,
   activeCompany: null,
+  tenants: [],
+  currentTenant: null,
   logout: () => {},
   setUser: () => {},
   setUserRole: () => {},
@@ -30,9 +46,13 @@ const defaultContext: CoreContextValue = {
   setLoading: () => {},
   setActiveBranch: () => {},
   setActiveCompany: () => {},
+  setTenants: () => {},
+  setCurrentTenant: () => {},
 };
 
 export const CoreContext = createContext<CoreContextValue>(defaultContext);
+
+const TENANT_KEY = 'tdp_core_tenant_id';
 
 export function CoreProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<any>(null);
@@ -41,12 +61,30 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [activeBranch, setActiveBranch] = useState<string | null>(null);
   const [activeCompany, setActiveCompany] = useState<string | null>(null);
+  const [tenants, setTenants] = useState<Tenant[]>([]);
+  const [currentTenant, setCurrentTenantState] = useState<Tenant | null>(() => {
+    const stored = localStorage.getItem(TENANT_KEY);
+    return stored ? JSON.parse(stored) : null;
+  });
+
+  const setCurrentTenant = useCallback((tenant: Tenant | null) => {
+    setCurrentTenantState(tenant);
+    if (tenant) {
+      localStorage.setItem(TENANT_KEY, JSON.stringify(tenant));
+      localStorage.setItem('tdp_core_tenant_id', tenant.id);
+    } else {
+      localStorage.removeItem(TENANT_KEY);
+      localStorage.removeItem('tdp_core_tenant_id');
+    }
+  }, []);
 
   const logout = useCallback(() => {
     setUser(null);
     setUserRole(null);
     setPermissions(null);
-  }, []);
+    setTenants([]);
+    setCurrentTenant(null);
+  }, [setCurrentTenant]);
 
   const value = useMemo(() => ({
     user,
@@ -55,6 +93,8 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
     loading,
     activeBranch,
     activeCompany,
+    tenants,
+    currentTenant,
     logout,
     setUser,
     setUserRole,
@@ -62,7 +102,9 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
     setLoading,
     setActiveBranch,
     setActiveCompany,
-  }), [user, userRole, permissions, loading, activeBranch, activeCompany, logout]);
+    setTenants,
+    setCurrentTenant,
+  }), [user, userRole, permissions, loading, activeBranch, activeCompany, tenants, currentTenant, logout, setCurrentTenant]);
 
   return (
     <CoreContext.Provider value={value}>

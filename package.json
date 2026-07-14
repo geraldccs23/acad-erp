@@ -10,7 +10,6 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.98.0",
     "bcryptjs": "^3.0.3",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
@@ -19,7 +18,9 @@
     "pg": "^8.21.0",
     "react": "^19.2.3",
     "react-dom": "^19.2.3",
-    "recharts": "^3.8.1"
+    "recharts": "^3.8.1",
+    "multer": "2.2.0",
+    "xlsx": "0.18.5"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.2.1",

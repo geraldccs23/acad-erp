@@ -29,9 +29,9 @@ const JWT_SECRET = process.env.JWT_SECRET || "change_me";
 // --------------------
 // JWT auth
 // --------------------
-function generateToken(user, permissions) {
+function generateToken(user, permissions, tenantId) {
   return jwt.sign(
-    { id: user.id, email: user.email, role: user.role, name: user.name, permissions: permissions || {} },
+    { id: user.id, email: user.email, role: user.role, name: user.name, permissions: permissions || {}, tenant_id: tenantId || null },
     JWT_SECRET,
     { expiresIn: "24h" }
   );
@@ -84,11 +84,25 @@ app.post("/api/auth/login", async (req, res) => {
       );
       if (roleRows.length > 0) permissions = roleRows[0].permissions || {};
     } catch {}
-    const token = generateToken(user, permissions);
+    const token = generateToken(user, permissions, user.default_tenant_id);
+    // Fetch user's tenants
+    let tenants = [];
+    try {
+      const { rows: tRows } = await pool.query(
+        `SELECT t.id, t.name, t.slug, tu.role as tenant_role
+         FROM public.tenants t
+         JOIN public.tenant_users tu ON tu.tenant_id = t.id
+         WHERE tu.user_id = $1 AND tu.is_active = true AND t.is_active = true
+         ORDER BY t.name`,
+        [user.id]
+      );
+      tenants = tRows;
+    } catch {}
     res.json({
       ok: true,
       token,
-      user: { id: user.id, email: user.email, name: user.name, role: user.role, permissions },
+      user: { id: user.id, email: user.email, name: user.name, role: user.role, permissions, default_tenant_id: user.default_tenant_id },
+      tenants,
     });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e?.message || e) });
@@ -108,7 +122,7 @@ app.get("/api/auth/session", requireJwt, async (req, res) => {
   } catch {}
   res.json({
     ok: true,
-    user: { id: req.user.id, email: req.user.email, name: req.user.name, role: req.user.role, permissions },
+    user: { id: req.user.id, email: req.user.email, name: req.user.name, role: req.user.role, permissions, default_tenant_id: req.user.tenant_id },
   });
 });
 
@@ -283,6 +297,198 @@ app.delete("/api/roles/:id", requireAdmin, async (req, res) => {
     );
     if (rowCount === 0) return res.status(404).json({ ok: false, error: "role not found or already inactive" });
     res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// --------------------
+// Tenants CRUD
+// --------------------
+
+// requireTenant: ensures req.user.tenant_id is set and valid
+function requireTenant(req, res, next) {
+  requireJwt(req, res, () => {
+    const tid = req.headers["x-tenant-id"] || req.user?.tenant_id;
+    if (!tid) return res.status(400).json({ ok: false, error: "tenant_id required (header x-tenant-id)" });
+    req.tenant_id = tid;
+    next();
+  });
+}
+
+// GET /api/tenants — list tenants for current user
+app.get("/api/tenants", requireJwt, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT t.id, t.name, t.slug, t.rif, t.is_active, t.created_at, tu.role as tenant_role
+       FROM public.tenants t
+       JOIN public.tenant_users tu ON tu.tenant_id = t.id
+       WHERE tu.user_id = $1 AND tu.is_active = true AND t.is_active = true
+       ORDER BY t.name`,
+      [req.user.id]
+    );
+    res.json({ ok: true, tenants: rows });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// POST /api/tenants — create tenant (auto-adds creator as owner)
+app.post("/api/tenants", requireJwt, async (req, res) => {
+  try {
+    const { name, rif, phone, email, address } = req.body || {};
+    if (!name) return res.status(400).json({ ok: false, error: "name required" });
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: t } = await client.query(
+        `INSERT INTO public.tenants (name, slug, rif, phone, email, address) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+        [name, slug, rif || null, phone || null, email || null, address || null]
+      );
+      await client.query(
+        `INSERT INTO public.tenant_users (tenant_id, user_id, role) VALUES ($1, $2, 'owner')`,
+        [t[0].id, req.user.id]
+      );
+      await client.query('COMMIT');
+      res.json({ ok: true, tenant: t[0] });
+    } catch (e2) {
+      await client.query('ROLLBACK');
+      throw e2;
+    } finally {
+      client.release();
+    }
+  } catch (e) {
+    const msg = e?.constraint === "tenants_slug_key" ? "tenant name already exists" : String(e?.message || e);
+    res.status(400).json({ ok: false, error: msg });
+  }
+});
+
+// PATCH /api/tenants/:id — update tenant
+app.patch("/api/tenants/:id", requireJwt, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, rif, phone, email, address, is_active } = req.body || {};
+    const sets = [];
+    const params = [];
+    let idx = 0;
+    if (name !== undefined) { idx++; sets.push(`name = $${idx}`); params.push(name); }
+    if (rif !== undefined) { idx++; sets.push(`rif = $${idx}`); params.push(rif); }
+    if (phone !== undefined) { idx++; sets.push(`phone = $${idx}`); params.push(phone); }
+    if (email !== undefined) { idx++; sets.push(`email = $${idx}`); params.push(email); }
+    if (address !== undefined) { idx++; sets.push(`address = $${idx}`); params.push(address); }
+    if (is_active !== undefined) { idx++; sets.push(`is_active = $${idx}`); params.push(is_active); }
+    if (sets.length === 0) return res.status(400).json({ ok: false, error: "no fields to update" });
+    idx++; params.push(id);
+    const { rows } = await pool.query(
+      `UPDATE public.tenants SET ${sets.join(", ")} WHERE id = $${idx} RETURNING *`,
+      params
+    );
+    if (rows.length === 0) return res.status(404).json({ ok: false, error: "tenant not found" });
+    res.json({ ok: true, tenant: rows[0] });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// DELETE /api/tenants/:id — soft delete tenant
+app.delete("/api/tenants/:id", requireAdmin, async (req, res) => {
+  try {
+    const { rowCount } = await pool.query(
+      "UPDATE public.tenants SET is_active = false WHERE id = $1 AND is_active = true",
+      [req.params.id]
+    );
+    if (rowCount === 0) return res.status(404).json({ ok: false, error: "tenant not found or already inactive" });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// GET /api/tenants/:id/users — list users in a tenant
+app.get("/api/tenants/:id/users", requireJwt, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT tu.id as tenant_user_id, tu.role as tenant_role, tu.is_active, tu.created_at,
+              u.id as user_id, u.email, u.name, u.role as global_role
+       FROM public.tenant_users tu
+       JOIN public.users u ON u.id = tu.user_id
+       WHERE tu.tenant_id = $1
+       ORDER BY u.email`,
+      [req.params.id]
+    );
+    res.json({ ok: true, users: rows });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// POST /api/tenants/:id/users — add user to tenant
+app.post("/api/tenants/:id/users", requireJwt, async (req, res) => {
+  try {
+    const { user_id, email, role } = req.body || {};
+    let targetUserId = user_id;
+    if (!targetUserId && email) {
+      const { rows } = await pool.query("SELECT id FROM public.users WHERE email = $1", [email.trim().toLowerCase()]);
+      if (rows.length === 0) return res.status(404).json({ ok: false, error: "user not found" });
+      targetUserId = rows[0].id;
+    }
+    if (!targetUserId) return res.status(400).json({ ok: false, error: "user_id or email required" });
+    const userRole = role || 'viewer';
+    const { rows } = await pool.query(
+      `INSERT INTO public.tenant_users (tenant_id, user_id, role) VALUES ($1, $2, $3)
+       ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = EXCLUDED.role, is_active = true
+       RETURNING *`,
+      [req.params.id, targetUserId, userRole]
+    );
+    res.json({ ok: true, tenant_user: rows[0] });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// DELETE /api/tenants/:id/users/:userId — remove user from tenant
+app.delete("/api/tenants/:id/users/:userId", requireJwt, async (req, res) => {
+  try {
+    const { rowCount } = await pool.query(
+      "DELETE FROM public.tenant_users WHERE tenant_id = $1 AND user_id = $2",
+      [req.params.id, req.params.userId]
+    );
+    if (rowCount === 0) return res.status(404).json({ ok: false, error: "not found" });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// POST /api/auth/select-tenant — set active tenant in JWT
+app.post("/api/auth/select-tenant", requireJwt, async (req, res) => {
+  try {
+    const { tenant_id } = req.body || {};
+    if (!tenant_id) return res.status(400).json({ ok: false, error: "tenant_id required" });
+    // Verify user belongs to tenant
+    const { rows } = await pool.query(
+      "SELECT role FROM public.tenant_users WHERE tenant_id = $1 AND user_id = $2 AND is_active = true",
+      [tenant_id, req.user.id]
+    );
+    if (rows.length === 0) return res.status(403).json({ ok: false, error: "not a member of this tenant" });
+    // Fetch tenant info
+    const { rows: tenants } = await pool.query("SELECT id, name, slug FROM public.tenants WHERE id = $1 AND is_active = true", [tenant_id]);
+    if (tenants.length === 0) return res.status(404).json({ ok: false, error: "tenant not found" });
+    // Update user default
+    await pool.query("UPDATE public.users SET default_tenant_id = $1 WHERE id = $2", [tenant_id, req.user.id]);
+    // Generate new token with tenant_id
+    const permissions = req.user.permissions || {};
+    const newToken = generateToken(
+      { id: req.user.id, email: req.user.email, role: req.user.role, name: req.user.name },
+      permissions, tenant_id
+    );
+    res.json({
+      ok: true,
+      token: newToken,
+      tenant: tenants[0],
+      tenant_role: rows[0].role,
+    });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e?.message || e) });
   }
@@ -2262,6 +2468,7 @@ app.delete("/api/settings/:entity/:id", requireJwt, async (req, res) => {
 
 const DATA_TABLES_ALLOWED = [
   'accounts_payable', 'attendance_logs', 'bank_accounts', 'bank_initial_balances',
+  'bank_statements', 'bank_statement_lines',
   'bank_transfers', 'banks', 'brands', 'cashea_installments', 'couriers', 'customers',
   'daily_rates', 'deliveries', 'delivery_zones', 'expense_recipients', 'expenses',
   'fordmac_config', 'income_lines', 'income_payments', 'incomes', 'inventory_movements',
@@ -2280,13 +2487,19 @@ function sanitizeIdent(s) {
   return s.replace(/[^a-z0-9_]/gi, '');
 }
 
+// Tables that are NOT tenant-scoped (shared/global)
+const GLOBAL_TABLES = ['users', 'api_tokens', 'roles', 'brands', 'product_brands', 'banks', 'tenants', 'tenant_users', 'tenant_invites'];
+
+function isTenantScoped(table) {
+  return !GLOBAL_TABLES.includes(table);
+}
+
 function requireDataAuth(req, res, next) {
-  const h = req.headers["authorization"] || "";
-  const token = h.startsWith("Bearer ") ? h.slice(7) : "";
-  if (!ADMIN_API_TOKEN || token !== ADMIN_API_TOKEN) {
-    return res.status(401).json({ ok: false, error: "unauthorized" });
-  }
-  next();
+  requireJwt(req, res, () => {
+    // Extract tenant_id from header or JWT
+    req.tenant_id = req.headers["x-tenant-id"] || req.user?.tenant_id || null;
+    next();
+  });
 }
 
 // GET /api/data/:table — list rows with filters
@@ -2307,6 +2520,13 @@ app.get("/api/data/:table", requireDataAuth, async (req, res) => {
     let sql = `SELECT ${selectCols} FROM public.${safeTable}`;
     const params = [];
     const conditions = [];
+
+    // Auto-inject tenant_id for tenant-scoped tables
+    if (isTenantScoped(table) && req.tenant_id) {
+      conditions.push(`tenant_id = $${params.length + 1}`);
+      params.push(req.tenant_id);
+    }
+
     const orderClauses = [];
     let limitVal = null;
     let offsetVal = null;
@@ -2348,7 +2568,57 @@ app.get("/api/data/:table", requireDataAuth, async (req, res) => {
       } else if (key.startsWith('is_')) {
         const col = sanitizeIdent(key.slice(3));
         if (col) { conditions.push(`${col} IS ${value === 'null' ? 'NULL' : value}`); }
+      } else if (key === 'or') {
+        // Supabase-compatible or() parser
+        // Format: "col1.op.val1,col2.op.val2,and(col3.op.val3,col4.op.val4)"
+        const orParts = value.split(',');
+        const orConditions = [];
+        for (const part of orParts) {
+          const andMatch = part.match(/^and\((.+)\)$/);
+          if (andMatch) {
+            const andParts = andMatch[1].split(',');
+            const andConds = [];
+            for (const ap of andParts) {
+              const parsed = parseOrCondition(ap.trim());
+              if (parsed) andConds.push(parsed);
+            }
+            if (andConds.length > 0) {
+              orConditions.push(`(${andConds.join(' AND ')})`);
+            }
+          } else {
+            const parsed = parseOrCondition(part.trim());
+            if (parsed) orConditions.push(parsed);
+          }
+        }
+        if (orConditions.length > 0) {
+          conditions.push(`(${orConditions.join(' OR ')})`);
+        }
       }
+    }
+
+    function parseOrCondition(expr) {
+      const m = expr.match(/^([a-z_][a-z0-9_]*)\.(\w+)\.?(.*)$/i);
+      if (!m) return null;
+      const col = sanitizeIdent(m[1]);
+      const op = m[2];
+      const val = m[3] || '';
+      if (!col) return null;
+      if (op === 'eq') { params.push(val); return `${col} = $${params.length}`; }
+      if (op === 'neq') { params.push(val); return `${col} != $${params.length}`; }
+      if (op === 'gt') { params.push(val); return `${col} > $${params.length}`; }
+      if (op === 'gte') { params.push(val); return `${col} >= $${params.length}`; }
+      if (op === 'lt') { params.push(val); return `${col} < $${params.length}`; }
+      if (op === 'lte') { params.push(val); return `${col} <= $${params.length}`; }
+      if (op === 'ilike') { params.push(`%${val.replace(/%/g, '')}%`); return `${col} ILIKE $${params.length}`; }
+      if (op === 'like') { params.push(`%${val.replace(/%/g, '')}%`); return `${col} LIKE $${params.length}`; }
+      if (op === 'is') { return val === 'null' ? `${col} IS NULL` : (params.push(val), `${col} = $${params.length}`); }
+      if (op === 'in') {
+        const vals = val.split(',').map(v => v.trim()).filter(Boolean);
+        if (vals.length === 0) return null;
+        const phs = vals.map(v => { params.push(v); return `$${params.length}`; });
+        return `${col} IN (${phs.join(',')})`;
+      }
+      return null;
     }
 
     if (req.query.order) {
@@ -2410,6 +2680,11 @@ app.post("/api/data/:table", requireDataAuth, async (req, res) => {
 
     if (rows.length === 0) return res.status(400).json({ ok: false, error: "empty body" });
 
+    // Auto-inject tenant_id for tenant-scoped tables
+    if (isTenantScoped(table) && req.tenant_id) {
+      rows.forEach(r => { if (!r.tenant_id) r.tenant_id = req.tenant_id; });
+    }
+
     const cols = Object.keys(rows[0]);
     const safeCols = cols.map(c => sanitizeIdent(c)).filter(Boolean);
 
@@ -2422,6 +2697,10 @@ app.post("/api/data/:table", requireDataAuth, async (req, res) => {
     });
 
     let sql = `INSERT INTO public.${safeTable} (${safeCols.join(',')}) VALUES ${valuePlaceholders.join(',')}`;
+    if (req.query.on_conflict) {
+      const conflictCol = sanitizeIdent(req.query.on_conflict);
+      if (conflictCol) sql += ` ON CONFLICT (${conflictCol}) DO UPDATE SET ${safeCols.filter(c => c !== conflictCol).map(c => `${c} = EXCLUDED.${c}`).join(',')}`;
+    }
     if (req.query.select === 'true' || req.query.returning) {
       sql += ' RETURNING *';
     }
@@ -2457,7 +2736,13 @@ app.patch("/api/data/:table/:id", requireDataAuth, async (req, res) => {
     });
     params.push(id);
 
-    const sql = `UPDATE public.${safeTable} SET ${setClauses.join(',')} WHERE ${idCol} = $${params.length} RETURNING *`;
+    let whereClause = `${idCol} = $${params.length}`;
+    if (isTenantScoped(table) && req.tenant_id) {
+      params.push(req.tenant_id);
+      whereClause += ` AND tenant_id = $${params.length}`;
+    }
+
+    const sql = `UPDATE public.${safeTable} SET ${setClauses.join(',')} WHERE ${whereClause} RETURNING *`;
     const { rows: updated } = await pool.query(sql, params);
     res.json({ ok: true, data: updated[0] || null });
   } catch (e) {
@@ -2477,11 +2762,1254 @@ app.delete("/api/data/:table/:id", requireDataAuth, async (req, res) => {
     const idCol = sanitizeIdent(req.query.id_col || 'id');
     if (!idCol) return res.status(400).json({ ok: false, error: "invalid id_col" });
 
+    const delParams = [id];
+    let delWhere = `${idCol} = $1`;
+    if (isTenantScoped(table) && req.tenant_id) {
+      delParams.push(req.tenant_id);
+      delWhere += ` AND tenant_id = $${delParams.length}`;
+    }
+
     const { rowCount } = await pool.query(
-      `DELETE FROM public.${safeTable} WHERE ${idCol} = $1`,
-      [id]
+      `DELETE FROM public.${safeTable} WHERE ${delWhere}`,
+      delParams
     );
     res.json({ ok: true, deleted: rowCount });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// POST /api/data/:table/query — generic update/delete with filters (for chained Supabase-style calls)
+app.post("/api/data/:table/query", requireJwt, async (req, res) => {
+  const { table } = req.params;
+  if (!DATA_TABLES_ALLOWED.includes(table)) {
+    return res.status(403).json({ ok: false, error: "table not allowed" });
+  }
+  try {
+    const safeTable = sanitizeIdent(table);
+    const { action, filters, data } = req.body || {};
+    if (!action || !filters) return res.status(400).json({ ok: false, error: "action and filters required" });
+
+    const conditions = [];
+    const params = [];
+    for (const [key, value] of Object.entries(filters)) {
+      if (key === 'or') {
+        const orParts = String(value).split(',');
+        const orConditions = [];
+        for (const part of orParts) {
+          const andMatch = part.match(/^and\((.+)\)$/);
+          if (andMatch) {
+            const andParts = andMatch[1].split(',');
+            const andConds = [];
+            for (const ap of andParts) {
+              const parsed = parseOrCondition(ap.trim());
+              if (parsed) andConds.push(parsed);
+            }
+            if (andConds.length > 0) orConditions.push(`(${andConds.join(' AND ')})`);
+          } else {
+            const parsed = parseOrCondition(part.trim());
+            if (parsed) orConditions.push(parsed);
+          }
+        }
+        if (orConditions.length > 0) conditions.push(`(${orConditions.join(' OR ')})`);
+      } else if (key.startsWith('eq_')) {
+        const col = sanitizeIdent(key.slice(3));
+        if (col) { conditions.push(`${col} = $${params.length + 1}`); params.push(value); }
+      } else if (key.startsWith('neq_')) {
+        const col = sanitizeIdent(key.slice(4));
+        if (col) { conditions.push(`${col} != $${params.length + 1}`); params.push(value); }
+      } else if (key.startsWith('in_')) {
+        const col = sanitizeIdent(key.slice(3));
+        if (col && value) {
+          const vals = String(value).split(',').map(v => v.trim()).filter(Boolean);
+          if (vals.length > 0) {
+            const phs = vals.map(v => { params.push(v); return `$${params.length}`; });
+            conditions.push(`${col} IN (${phs.join(',')})`);
+          }
+        }
+      } else if (key.startsWith('ilike_')) {
+        const col = sanitizeIdent(key.slice(6));
+        if (col) { conditions.push(`${col} ILIKE $${params.length + 1}`); params.push(value); }
+      }
+    }
+
+    // Auto-inject tenant_id for tenant-scoped tables
+    if (isTenantScoped(table) && req.tenant_id) {
+      conditions.push(`tenant_id = $${params.length + 1}`);
+      params.push(req.tenant_id);
+    }
+
+    if (conditions.length === 0) return res.status(400).json({ ok: false, error: "no filters provided" });
+    const whereClause = conditions.join(' AND ');
+
+    if (action === 'update' && data) {
+      const setCols = Object.keys(data);
+      const setClauses = setCols.map((c, i) => { params.push(data[c]); return `${sanitizeIdent(c)} = $${params.length}`; });
+      const sql = `UPDATE public.${safeTable} SET ${setClauses.join(',')} WHERE ${whereClause} RETURNING *`;
+      const { rows } = await pool.query(sql, params);
+      return res.json({ ok: true, data: rows });
+    }
+
+    if (action === 'delete') {
+      const sql = `DELETE FROM public.${safeTable} WHERE ${whereClause} RETURNING id`;
+      const { rows } = await pool.query(sql, params);
+      return res.json({ ok: true, deleted: rows.length });
+    }
+
+    return res.status(400).json({ ok: false, error: "unknown action" });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// =============================================================================
+// Bank Statement Import (CSV/Excel upload for bank reconciliation)
+// =============================================================================
+
+// POST /api/bank-statements/preview — Upload file, parse, return preview
+app.post("/api/bank-statements/preview", requireDataAuth, importUpload.single("file"), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ ok: false, error: "No file uploaded" });
+    const bankAccountId = req.body.bank_account_id;
+    if (!bankAccountId) return res.status(400).json({ ok: false, error: "bank_account_id required" });
+
+    // Verify account exists and belongs to tenant
+    const { rows: accounts } = await pool.query(
+      `SELECT ba.id, ba.bank_code, ba.reference, b.name as bank_name
+       FROM public.bank_accounts ba
+       JOIN public.banks b ON b.code = ba.bank_code
+       WHERE ba.id = $1 AND ba.tenant_id = $2`,
+      [bankAccountId, req.tenant_id]
+    );
+    if (accounts.length === 0) return res.status(404).json({ ok: false, error: "Bank account not found" });
+
+    const rawRows = parseUploadedFile(req.file);
+    if (rawRows.length === 0) return res.status(400).json({ ok: false, error: "File is empty" });
+
+    // Smart column detection for bank statements
+    const colPatterns = {
+      date: /^(fecha|date|fec|trans_date|transaction_date|fecha_operacion|fecha_transaccion)$/i,
+      description: /^(descripcion|description|desc|concepto|concept|detalle|memo|detail|glosa)$/i,
+      reference: /^(referencia|reference|ref|nro_doc|documento|comprobante|nro_operacion)$/i,
+      debit: /^(debe|debito|debit|cargos|cargo|debitos|draw|withdrawal)$/i,
+      credit: /^(haber|credito|credit|abonos|abono|credits|deposit|deposito)$/i,
+      amount: /^(monto|amount|importe|total|valor)$/i,
+      balance: /^(saldo|balance|disponible|available)$/i,
+      number: /^(nro|num|numero|number|#|linea)$/i,
+    };
+
+    const headers = rawRows.length > 0 ? Object.keys(rawRows[0]) : [];
+    const colMap = {};
+    for (const h of headers) {
+      const normalized = h.toLowerCase().trim().replace(/[\s]/g, "_");
+      for (const [field, pattern] of Object.entries(colPatterns)) {
+        if (pattern.test(normalized) && !colMap[field]) {
+          colMap[field] = h;
+          break;
+        }
+      }
+    }
+
+    // If no amount column found but there are separate debit/credit, use them
+    // If only 'amount' found, try to determine sign from context
+    let parsedLines = [];
+    let totalCredits = 0;
+    let totalDebits = 0;
+    let balance = 0;
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const row = rawRows[i];
+      const dateRaw = colMap.date ? row[colMap.date] : "";
+      const desc = colMap.description ? row[colMap.description] : "";
+      const ref = colMap.reference ? row[colMap.reference] : "";
+      const lineNum = colMap.number ? parseInt(String(row[colMap.number]).replace(/[^\d]/g, "")) : i + 1;
+
+      // Parse date
+      let txDate = null;
+      if (dateRaw) {
+        // Try common date formats
+        const d = String(dateRaw).trim();
+        if (/^\d{4}-\d{2}-\d{2}/.test(d)) txDate = d.slice(0, 10);
+        else if (/^\d{2}\/\d{2}\/\d{4}$/.test(d)) {
+          const [mm, dd, yyyy] = d.split("/");
+          txDate = `${yyyy}-${mm}-${dd}`;
+        } else if (/^\d{2}-\d{2}-\d{4}$/.test(d)) {
+          const [dd, mm, yyyy] = d.split("-");
+          txDate = `${yyyy}-${mm}-${dd}`;
+        } else {
+          const parsed = new Date(d);
+          if (!isNaN(parsed.getTime())) txDate = parsed.toISOString().slice(0, 10);
+        }
+      }
+
+      let debit = 0;
+      let credit = 0;
+
+      if (colMap.debit && colMap.credit) {
+        debit = parseFloat(String(row[colMap.debit] || "0").replace(/[^\d.-]/g, "")) || 0;
+        credit = parseFloat(String(row[colMap.credit] || "0").replace(/[^\d.-]/g, "")) || 0;
+      } else if (colMap.amount) {
+        const amount = parseFloat(String(row[colMap.amount] || "0").replace(/[^\d.-]/g, "")) || 0;
+        if (amount < 0) debit = Math.abs(amount);
+        else credit = amount;
+      }
+
+      const rowBalance = colMap.balance ? parseFloat(String(row[colMap.balance] || "0").replace(/[^\d.-]/g, "")) || 0 : 0;
+
+      totalCredits += credit;
+      totalDebits += debit;
+      balance = rowBalance || balance;
+
+      if (txDate) {
+        parsedLines.push({
+          line_number: lineNum,
+          transaction_date: txDate,
+          description: String(desc || "").trim(),
+          reference: String(ref || "").trim(),
+          debit,
+          credit,
+          balance: rowBalance || null,
+          raw_data: row,
+        });
+      }
+    }
+
+    const account = accounts[0];
+    res.json({
+      ok: true,
+      filename: req.file.originalname,
+      bank_account: { id: account.id, bank_name: account.bank_name, reference: account.reference },
+      total_lines: parsedLines.length,
+      column_map: colMap,
+      total_credits: Math.round(totalCredits * 100) / 100,
+      total_debits: Math.round(totalDebits * 100) / 100,
+      closing_balance: balance,
+      lines: parsedLines.slice(0, 200),
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// POST /api/bank-statements/confirm — Store parsed statement in DB
+app.post("/api/bank-statements/confirm", requireDataAuth, async (req, res) => {
+  try {
+    const { bank_account_id, filename, lines, closing_balance } = req.body || {};
+    if (!bank_account_id || !lines || !Array.isArray(lines) || lines.length === 0) {
+      return res.status(400).json({ ok: false, error: "bank_account_id and lines[] required" });
+    }
+
+    const tenantId = req.tenant_id;
+    const totalCredits = lines.reduce((s, l) => s + (parseFloat(l.credit) || 0), 0);
+    const totalDebits = lines.reduce((s, l) => s + (parseFloat(l.debit) || 0), 0);
+
+    // Create statement header
+    const { rows: stmt } = await pool.query(
+      `INSERT INTO public.bank_statements
+        (tenant_id, bank_account_id, filename, uploaded_by, total_credits, total_debits, line_count, closing_balance)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING *`,
+      [tenantId, bank_account_id, filename || "unknown.csv", req.user.email, totalCredits, totalDebits, lines.length, closing_balance || 0]
+    );
+
+    const statementId = stmt[0].id;
+
+    // Insert lines in batches of 50
+    for (let i = 0; i < lines.length; i += 50) {
+      const batch = lines.slice(i, i + 50);
+      const values = [];
+      const placeholders = [];
+      let idx = 0;
+      for (const line of batch) {
+        idx++; placeholders.push(`($${idx}, $${idx + 1}, $${idx + 2}, $${idx + 3}, $${idx + 4}, $${idx + 5}, $${idx + 6}, $${idx + 7}, $${idx + 8}, $${idx + 9})`);
+        values.push(
+          statementId, tenantId, line.line_number || 0,
+          line.transaction_date, line.description || "", line.reference || null,
+          line.debit || 0, line.credit || 0, line.balance || null,
+          JSON.stringify(line.raw_data || {})
+        );
+        idx += 9;
+      }
+      await pool.query(
+        `INSERT INTO public.bank_statement_lines
+          (statement_id, tenant_id, line_number, transaction_date, description, reference, debit, credit, balance, raw_data)
+         VALUES ${placeholders.join(", ")}`,
+        values
+      );
+    }
+
+    res.json({ ok: true, statement: stmt[0], imported_lines: lines.length });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// GET /api/bank-statements — list statements for tenant
+app.get("/api/bank-statements", requireDataAuth, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT bs.*, ba.reference as account_reference, b.name as bank_name
+       FROM public.bank_statements bs
+       JOIN public.bank_accounts ba ON ba.id = bs.bank_account_id
+       JOIN public.banks b ON b.code = ba.bank_code
+       WHERE bs.tenant_id = $1
+       ORDER BY bs.created_at DESC
+       LIMIT 50`,
+      [req.tenant_id]
+    );
+    res.json({ ok: true, statements: rows });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// GET /api/bank-statements/:id/lines — list lines for a statement
+app.get("/api/bank-statements/:id/lines", requireDataAuth, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT * FROM public.bank_statement_lines
+       WHERE statement_id = $1 AND tenant_id = $2
+       ORDER BY line_number ASC, transaction_date ASC`,
+      [req.params.id, req.tenant_id]
+    );
+    res.json({ ok: true, lines: rows });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// DELETE /api/bank-statements/:id — delete statement and its lines
+app.delete("/api/bank-statements/:id", requireDataAuth, async (req, res) => {
+  try {
+    const { rowCount } = await pool.query(
+      "DELETE FROM public.bank_statements WHERE id = $1 AND tenant_id = $2",
+      [req.params.id, req.tenant_id]
+    );
+    if (rowCount === 0) return res.status(404).json({ ok: false, error: "not found" });
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// =============================================================================
+// Bank Statement Conciliation (auto-match + manual match)
+// =============================================================================
+
+// GET /api/bank-statements/:id/stats — reconciliation statistics for a statement
+app.get("/api/bank-statements/:id/stats", requireDataAuth, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT
+         COUNT(*)::int AS total,
+         COUNT(*) FILTER (WHERE reconciled)::int AS reconciled,
+         COUNT(*) FILTER (WHERE NOT reconciled AND credit > 0)::int AS unreconciled_credits,
+         COUNT(*) FILTER (WHERE NOT reconciled AND debit > 0)::int AS unreconciled_debits,
+         COALESCE(SUM(credit) FILTER (WHERE NOT reconciled), 0) AS unreconciled_credit_total,
+         COALESCE(SUM(debit) FILTER (WHERE NOT reconciled), 0) AS unreconciled_debit_total
+       FROM public.bank_statement_lines
+       WHERE statement_id = $1 AND tenant_id = $2`,
+      [req.params.id, req.tenant_id]
+    );
+    res.json({ ok: true, stats: rows[0] });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// POST /api/bank-statements/:id/auto-match — automatically match bank lines to internal records
+// Rules:
+//   - Credit lines (money IN) → match income_payments by amount + bank_account_id + date (±3 days)
+//   - Debit lines (money OUT) → match expenses by amount + bank_account_id + date (±3 days)
+app.post("/api/bank-statements/:id/auto-match", requireDataAuth, async (req, res) => {
+  try {
+    const stmtId = req.params.id;
+    const tenantId = req.tenant_id;
+
+    // Verify statement exists and belongs to tenant
+    const { rows: stmtRows } = await pool.query(
+      "SELECT id, bank_account_id FROM public.bank_statements WHERE id = $1 AND tenant_id = $2",
+      [stmtId, tenantId]
+    );
+    if (stmtRows.length === 0) return res.status(404).json({ ok: false, error: "Statement not found" });
+    const bankAccountId = stmtRows[0].bank_account_id;
+
+    // Get unmatched credit lines (money IN)
+    const { rows: creditLines } = await pool.query(
+      `SELECT id, transaction_date, credit, reference, description
+       FROM public.bank_statement_lines
+       WHERE statement_id = $1 AND tenant_id = $2 AND NOT reconciled AND credit > 0
+       ORDER BY transaction_date, credit`,
+      [stmtId, tenantId]
+    );
+
+    // Get unmatched debit lines (money OUT)
+    const { rows: debitLines } = await pool.query(
+      `SELECT id, transaction_date, debit, reference, description
+       FROM public.bank_statement_lines
+       WHERE statement_id = $1 AND tenant_id = $2 AND NOT reconciled AND debit > 0
+       ORDER BY transaction_date, debit`,
+      [stmtId, tenantId]
+    );
+
+    // Get candidate income_payments for this bank account
+    const { rows: incomeCandidates } = await pool.query(
+      `SELECT ip.id, ip.amount, ip.created_at::date AS tx_date, ip.bank_account_id
+       FROM public.income_payments ip
+       WHERE ip.bank_account_id = $1
+         AND ip.tenant_id = $2
+         AND NOT EXISTS (
+           SELECT 1 FROM public.bank_statement_lines bsl
+           WHERE bsl.reconciled_table = 'income_payments' AND bsl.reconciled_id = ip.id
+         )`,
+      [bankAccountId, tenantId]
+    );
+
+    // Get candidate expenses for this bank account
+    const { rows: expenseCandidates } = await pool.query(
+      `SELECT e.id, e.amount, e.created_at::date AS tx_date, e.bank_account_id
+       FROM public.expenses e
+       WHERE e.bank_account_id = $1
+         AND e.tenant_id = $2
+         AND NOT EXISTS (
+           SELECT 1 FROM public.bank_statement_lines bsl
+           WHERE bsl.reconciled_table = 'expenses' AND bsl.reconciled_id = e.id
+         )`,
+      [bankAccountId, tenantId]
+    );
+
+    const DATE_TOLERANCE = 3; // days
+    let matched = 0;
+    const matchedIds = []; // ids of lines that got matched
+
+    // Match credit lines → income_payments
+    for (const line of creditLines) {
+      const best = incomeCandidates.find((c) => {
+        const diff = Math.abs(
+          (new Date(c.tx_date).getTime() - new Date(line.transaction_date).getTime()) / 86400000
+        );
+        return diff <= DATE_TOLERANCE && Math.abs(c.amount - line.credit) < 0.01;
+      });
+      if (best) {
+        await pool.query(
+          `UPDATE public.bank_statement_lines
+           SET reconciled = true, reconciled_table = 'income_payments', reconciled_id = $1, reconciled_at = now()
+           WHERE id = $2`,
+          [best.id, line.id]
+        );
+        // Remove from candidates so it's not matched again
+        incomeCandidates.splice(incomeCandidates.indexOf(best), 1);
+        matched++;
+        matchedIds.push(line.id);
+      }
+    }
+
+    // Match debit lines → expenses
+    for (const line of debitLines) {
+      const best = expenseCandidates.find((c) => {
+        const diff = Math.abs(
+          (new Date(c.tx_date).getTime() - new Date(line.transaction_date).getTime()) / 86400000
+        );
+        return diff <= DATE_TOLERANCE && Math.abs(c.amount - line.debit) < 0.01;
+      });
+      if (best) {
+        await pool.query(
+          `UPDATE public.bank_statement_lines
+           SET reconciled = true, reconciled_table = 'expenses', reconciled_id = $1, reconciled_at = now()
+           WHERE id = $2`,
+          [best.id, line.id]
+        );
+        expenseCandidates.splice(expenseCandidates.indexOf(best), 1);
+        matched++;
+        matchedIds.push(line.id);
+      }
+    }
+
+    res.json({ ok: true, matched, unmatched: creditLines.length + debitLines.length - matched });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// POST /api/bank-statements/manual-match — manually match one bank line to an internal record
+app.post("/api/bank-statements/manual-match", requireDataAuth, async (req, res) => {
+  try {
+    const { line_id, table_name, record_id } = req.body || {};
+    if (!line_id || !table_name || !record_id) {
+      return res.status(400).json({ ok: false, error: "line_id, table_name, record_id required" });
+    }
+    if (!["income_payments", "expenses"].includes(table_name)) {
+      return res.status(400).json({ ok: false, error: "table_name must be income_payments or expenses" });
+    }
+
+    // Verify line exists and belongs to tenant
+    const { rows: lines } = await pool.query(
+      "SELECT id FROM public.bank_statement_lines WHERE id = $1 AND tenant_id = $2",
+      [line_id, req.tenant_id]
+    );
+    if (lines.length === 0) return res.status(404).json({ ok: false, error: "Line not found" });
+
+    // Verify the record exists in the target table
+    const { rows: recs } = await pool.query(
+      `SELECT id FROM public.${table_name} WHERE id = $1 AND tenant_id = $2`,
+      [record_id, req.tenant_id]
+    );
+    if (recs.length === 0) return res.status(404).json({ ok: false, error: "Record not found" });
+
+    await pool.query(
+      `UPDATE public.bank_statement_lines
+       SET reconciled = true, reconciled_table = $1, reconciled_id = $2, reconciled_at = now()
+       WHERE id = $3`,
+      [table_name, record_id, line_id]
+    );
+
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// POST /api/bank-statements/unmatch — undo a reconciliation for one or more lines
+app.post("/api/bank-statements/unmatch", requireDataAuth, async (req, res) => {
+  try {
+    const { line_ids } = req.body || {};
+    if (!line_ids || !Array.isArray(line_ids) || line_ids.length === 0) {
+      return res.status(400).json({ ok: false, error: "line_ids[] required" });
+    }
+
+    const { rowCount } = await pool.query(
+      `UPDATE public.bank_statement_lines
+       SET reconciled = false, reconciled_table = NULL, reconciled_id = NULL, reconciled_at = NULL
+       WHERE id = ANY($1) AND tenant_id = $2 AND reconciled`,
+      [line_ids, req.tenant_id]
+    );
+
+    res.json({ ok: true, unmatched: rowCount });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// GET /api/bank-statements/:id/candidates — list unmatched internal records that could match
+app.get("/api/bank-statements/:id/candidates", requireDataAuth, async (req, res) => {
+  try {
+    const stmtId = req.params.id;
+    const tenantId = req.tenant_id;
+
+    const { rows: stmtRows } = await pool.query(
+      "SELECT bank_account_id FROM public.bank_statements WHERE id = $1 AND tenant_id = $2",
+      [stmtId, tenantId]
+    );
+    if (stmtRows.length === 0) return res.status(404).json({ ok: false, error: "Statement not found" });
+    const bankAccountId = stmtRows[0].bank_account_id;
+
+    // Income payments (credits) not yet reconciled
+    const { rows: incomes } = await pool.query(
+      `SELECT ip.id, ip.amount, ip.created_at::date AS tx_date, ip.payment_type, i.doc_number, i.client_name
+       FROM public.income_payments ip
+       JOIN public.incomes i ON i.id = ip.income_id
+       WHERE ip.bank_account_id = $1 AND ip.tenant_id = $2
+         AND NOT EXISTS (
+           SELECT 1 FROM public.bank_statement_lines bsl
+           WHERE bsl.reconciled_table = 'income_payments' AND bsl.reconciled_id = ip.id
+         )
+       ORDER BY ip.created_at DESC
+       LIMIT 200`,
+      [bankAccountId, tenantId]
+    );
+
+    // Expenses (debits) not yet reconciled
+    const { rows: expenses } = await pool.query(
+      `SELECT e.id, e.amount, e.created_at::date AS tx_date, e.payment_type, e.concept, er.name AS recipient_name
+       FROM public.expenses e
+       LEFT JOIN public.expense_recipients er ON er.id = e.recipient_id
+       WHERE e.bank_account_id = $1 AND e.tenant_id = $2
+         AND NOT EXISTS (
+           SELECT 1 FROM public.bank_statement_lines bsl
+           WHERE bsl.reconciled_table = 'expenses' AND bsl.reconciled_id = e.id
+         )
+       ORDER BY e.created_at DESC
+       LIMIT 200`,
+      [bankAccountId, tenantId]
+    );
+
+    res.json({ ok: true, incomes, expenses });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// =============================================================================
+// SENIAT Fiscal Declarations — Libro de Ventas & Libro de Compras
+// =============================================================================
+
+// GET /api/fiscal/libro-ventas — preview sales data for a period
+app.get("/api/fiscal/libro-ventas", requireDataAuth, async (req, res) => {
+  try {
+    const tenantId = req.tenant_id;
+    const month = parseInt(req.query.month || String(new Date().getMonth() + 1));
+    const year = parseInt(req.query.year || String(new Date().getFullYear()));
+    const branch = req.query.branch || null;
+
+    const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
+    const endDate = new Date(year, month, 0).toISOString().slice(0, 10);
+
+    let query = `
+      SELECT i.id, i.document_number, i.document_type, i.branch, i.created_at,
+             i.customer_name, i.customer_id, i.total_amount, i.discount_usd, i.type,
+             COALESCE(il.cantidad, 0) as cantidad, COALESCE(il.total_linea_usd, 0) as total_linea_usd,
+             COALESCE(il.precio_unitario_usd, 0) as precio_unitario_usd,
+             il.codigo_producto, il.descripcion,
+             COALESCE(i.exchange_rate, 1) as exchange_rate
+      FROM public.incomes i
+      LEFT JOIN public.income_lines il ON il.income_id = i.id
+      WHERE i.tenant_id = $1
+        AND i.created_at >= $2::date
+        AND i.created_at < ($3::date + INTERVAL '1 day')
+        AND i.type = 'Venta'
+    `;
+    const params = [tenantId, startDate, endDate];
+    let idx = 3;
+
+    if (branch) {
+      idx++;
+      query += ` AND i.branch = $${idx}`;
+      params.push(branch);
+    }
+
+    query += ` ORDER BY i.created_at ASC, i.id ASC`;
+
+    const { rows } = await pool.query(query, params);
+
+    // Fetch tenant info
+    const { rows: tenants } = await pool.query(
+      "SELECT name, rif FROM public.tenants WHERE id = $1",
+      [tenantId]
+    );
+    const tenant = tenants[0] || { name: "Empresa", rif: "J-000000000-0" };
+
+    // Aggregate by document
+    const docMap = new Map();
+    for (const r of rows) {
+      const key = r.id;
+      if (!docMap.has(key)) {
+        docMap.set(key, {
+          document_number: r.document_number,
+          document_type: r.document_type,
+          branch: r.branch,
+          date: r.created_at,
+          customer_name: r.customer_name || "",
+          customer_id: r.customer_id || "",
+          total_amount: 0,
+          discount_usd: 0,
+          exchange_rate: r.exchange_rate || 1,
+          items: [],
+        });
+      }
+      const doc = docMap.get(key);
+      doc.total_amount += parseFloat(r.total_linea_usd) || 0;
+      doc.discount_usd += parseFloat(r.discount_usd) || 0;
+      if (r.codigo_producto) {
+        doc.items.push({
+          codigo: r.codigo_producto,
+          desc: r.descripcion || "",
+          qty: parseFloat(r.cantidad) || 0,
+          precio: parseFloat(r.precio_unitario_usd) || 0,
+          total: parseFloat(r.total_linea_usd) || 0,
+        });
+      }
+    }
+
+    const documents = Array.from(docMap.values());
+    const totalVentas = documents.reduce((s, d) => s + d.total_amount, 0);
+    const baseImponible = totalVentas / 1.16;
+    const ivaDebito = totalVentas - baseImponible;
+
+    res.json({
+      ok: true,
+      period: { month, year, startDate, endDate },
+      tenant: { name: tenant.name, rif: tenant.rif },
+      documents,
+      summary: {
+        total_documents: documents.length,
+        total_ventas: Math.round(totalVentas * 100) / 100,
+        base_imponible: Math.round(baseImponible * 100) / 100,
+        iva_debito: Math.round(ivaDebito * 100) / 100,
+      },
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// GET /api/fiscal/libro-compras — preview purchases data for a period
+app.get("/api/fiscal/libro-compras", requireDataAuth, async (req, res) => {
+  try {
+    const tenantId = req.tenant_id;
+    const month = parseInt(req.query.month || String(new Date().getMonth() + 1));
+    const year = parseInt(req.query.year || String(new Date().getFullYear()));
+    const branch = req.query.branch || null;
+
+    const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
+    const endDate = new Date(year, month, 0).toISOString().slice(0, 10);
+
+    let query = `
+      SELECT ap.id, ap.branch, ap.provider_name, ap.amount, ap.amount_bs,
+             ap.concept, ap.exchange_rate, ap.created_at, ap.purchase_doc,
+             ap.purchase_source, ap.status
+      FROM public.accounts_payable ap
+      WHERE ap.tenant_id = $1
+        AND ap.created_at >= $2::date
+        AND ap.created_at < ($3::date + INTERVAL '1 day')
+    `;
+    const params = [tenantId, startDate, endDate];
+    let idx = 3;
+
+    if (branch) {
+      idx++;
+      query += ` AND ap.branch = $${idx}`;
+      params.push(branch);
+    }
+
+    query += ` ORDER BY ap.created_at ASC, ap.id ASC`;
+
+    const { rows } = await pool.query(query, params);
+
+    // Fetch tenant info
+    const { rows: tenants } = await pool.query(
+      "SELECT name, rif FROM public.tenants WHERE id = $1",
+      [tenantId]
+    );
+    const tenant = tenants[0] || { name: "Empresa", rif: "J-000000000-0" };
+
+    const documents = rows.map(r => {
+      const conceptText = r.concept || "";
+      const baseAmount = r.amount / 1.16;
+      const ivaAmount = r.amount - baseAmount;
+      return {
+        purchase_doc: r.purchase_doc || "",
+        provider_name: r.provider_name || "",
+        branch: r.branch,
+        date: r.created_at,
+        amount_usd: r.amount || 0,
+        amount_bs: r.amount_bs || 0,
+        exchange_rate: r.exchange_rate || 1,
+        base_imponible: Math.round(baseAmount * 100) / 100,
+        iva: Math.round(ivaAmount * 100) / 100,
+        concept: conceptText,
+        status: r.status,
+      };
+    });
+
+    const totalCompras = documents.reduce((s, d) => s + d.amount_usd, 0);
+    const totalBase = documents.reduce((s, d) => s + d.base_imponible, 0);
+    const totalIva = documents.reduce((s, d) => s + d.iva, 0);
+
+    res.json({
+      ok: true,
+      period: { month, year, startDate, endDate },
+      tenant: { name: tenant.name, rif: tenant.rif },
+      documents,
+      summary: {
+        total_documents: documents.length,
+        total_compras: Math.round(totalCompras * 100) / 100,
+        base_imponible: Math.round(totalBase * 100) / 100,
+        iva_soadportado: Math.round(totalIva * 100) / 100,
+      },
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// GET /api/fiscal/libro-ventas/xml — generate SENIAT XML for Libro de Ventas
+app.get("/api/fiscal/libro-ventas/xml", requireDataAuth, async (req, res) => {
+  try {
+    const tenantId = req.tenant_id;
+    const month = parseInt(req.query.month || String(new Date().getMonth() + 1));
+    const year = parseInt(req.query.year || String(new Date().getFullYear()));
+    const branch = req.query.branch || null;
+
+    const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
+    const endDate = new Date(year, month, 0).toISOString().slice(0, 10);
+
+    // Query incomes for the period
+    let query = `
+      SELECT i.id, i.document_number, i.document_type, i.branch, i.created_at,
+             i.customer_name, i.customer_id, i.total_amount, i.discount_usd, i.type,
+             COALESCE(i.exchange_rate, 1) as exchange_rate
+      FROM public.incomes i
+      WHERE i.tenant_id = $1
+        AND i.created_at >= $2::date
+        AND i.created_at < ($3::date + INTERVAL '1 day')
+        AND i.type = 'Venta'
+    `;
+    const params = [tenantId, startDate, endDate];
+    let idx = 3;
+    if (branch) { idx++; query += ` AND i.branch = $${idx}`; params.push(branch); }
+    query += ` ORDER BY i.created_at ASC, i.id ASC`;
+
+    const { rows } = await pool.query(query, params);
+
+    const { rows: tenants } = await pool.query("SELECT name, rif FROM public.tenants WHERE id = $1", [tenantId]);
+    const tenant = tenants[0] || { name: "Empresa", rif: "J-000000000-0" };
+
+    // Build XML
+    const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const pad = (n, len = 10) => String(n).padStart(len, "0");
+
+    let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
+    xml += `<LibroCompraVenta xmlns="http://www.seniat.gob.ve/esquemas/libroCompraVenta/v1.1" version="1.1">\n`;
+    xml += `  <Encabezado>\n`;
+    xml += `    <Razonsocial>${esc(tenant.name)}</Razonsocial>\n`;
+    xml += `    <Rif>${esc(tenant.rif)}</Rif>\n`;
+    xml += `    <Periodo>${year}/${String(month).padStart(2, "0")}</Periodo>\n`;
+    xml += `    <TipoLibro>01</TipoLibro>\n`;
+    xml += `    <TipoOperacion>V</TipoOperacion>\n`;
+    xml += `    <TotalRenglones>${rows.length}</TotalRenglones>\n`;
+    xml += `  </Encabezado>\n`;
+    xml += `  <Detalles>\n`;
+
+    let nroLinea = 1;
+    for (const r of rows) {
+      const totalVta = parseFloat(r.total_amount) || 0;
+      const baseImp = totalVta / 1.16;
+      const ivaCalc = totalVta - baseImp;
+      const dateStr = new Date(r.created_at).toISOString().slice(0, 10);
+      const tipoDoc = (r.document_type || "Factura").includes("Nota") ? "03" : "01";
+
+      xml += `    <Dato>\n`;
+      xml += `      <NroLinea>${nroLinea++}</NroLinea>\n`;
+      xml += `      <TipoDocumento>${tipoDoc}</TipoDocumento>\n`;
+      xml += `      <NroFactura>${esc(r.document_number)}</NroFactura>\n`;
+      xml += `      <NroControl>${esc(r.document_number)}</NroControl>\n`;
+      xml += `      <FechaOperacion>${dateStr}</FechaOperacion>\n`;
+      xml += `      <TipoOperacion>1</TipoOperacion>\n`;
+      xml += `      <Rif>${esc(r.customer_id || "000000000")}</Rif>\n`;
+      xml += `      <RazonSocial>${esc(r.customer_name || "CLIENTE GENERICO")}</RazonSocial>\n`;
+      xml += `      <MontoTotal>${totalVta.toFixed(2)}</MontoTotal>\n`;
+      xml += `      <BaseImponible>${baseImp.toFixed(2)}</BaseImponible>\n`;
+      xml += `      <Alicuota>16.00</Alicuota>\n`;
+      xml += `      <IVA>${ivaCalc.toFixed(2)}</IVA>\n`;
+      xml += `    </Dato>\n`;
+    }
+
+    xml += `  </Detalles>\n`;
+    xml += `</LibroCompraVenta>`;
+
+    res.setHeader("Content-Type", "application/xml; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="libro_ventas_${year}_${String(month).padStart(2, "0")}.xml"`);
+    res.send(xml);
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// GET /api/fiscal/libro-compras/xml — generate SENIAT XML for Libro de Compras
+app.get("/api/fiscal/libro-compras/xml", requireDataAuth, async (req, res) => {
+  try {
+    const tenantId = req.tenant_id;
+    const month = parseInt(req.query.month || String(new Date().getMonth() + 1));
+    const year = parseInt(req.query.year || String(new Date().getFullYear()));
+    const branch = req.query.branch || null;
+
+    const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
+    const endDate = new Date(year, month, 0).toISOString().slice(0, 10);
+
+    let query = `
+      SELECT ap.id, ap.branch, ap.provider_name, ap.amount, ap.amount_bs,
+             ap.concept, ap.exchange_rate, ap.created_at, ap.purchase_doc
+      FROM public.accounts_payable ap
+      WHERE ap.tenant_id = $1
+        AND ap.created_at >= $2::date
+        AND ap.created_at < ($3::date + INTERVAL '1 day')
+    `;
+    const params = [tenantId, startDate, endDate];
+    let idx = 3;
+    if (branch) { idx++; query += ` AND ap.branch = $${idx}`; params.push(branch); }
+    query += ` ORDER BY ap.created_at ASC, ap.id ASC`;
+
+    const { rows } = await pool.query(query, params);
+
+    const { rows: tenants } = await pool.query("SELECT name, rif FROM public.tenants WHERE id = $1", [tenantId]);
+    const tenant = tenants[0] || { name: "Empresa", rif: "J-000000000-0" };
+
+    const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+    let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
+    xml += `<LibroCompraVenta xmlns="http://www.seniat.gob.ve/esquemas/libroCompraVenta/v1.1" version="1.1">\n`;
+    xml += `  <Encabezado>\n`;
+    xml += `    <Razonsocial>${esc(tenant.name)}</Razonsocial>\n`;
+    xml += `    <Rif>${esc(tenant.rif)}</Rif>\n`;
+    xml += `    <Periodo>${year}/${String(month).padStart(2, "0")}</Periodo>\n`;
+    xml += `    <TipoLibro>02</TipoLibro>\n`;
+    xml += `    <TipoOperacion>C</TipoOperacion>\n`;
+    xml += `    <TotalRenglones>${rows.length}</TotalRenglones>\n`;
+    xml += `  </Encabezado>\n`;
+    xml += `  <Detalles>\n`;
+
+    let nroLinea = 1;
+    for (const r of rows) {
+      const totalCpa = parseFloat(r.amount) || 0;
+      const baseImp = totalCpa / 1.16;
+      const ivaCalc = totalCpa - baseImp;
+      const dateStr = new Date(r.created_at).toISOString().slice(0, 10);
+
+      xml += `    <Dato>\n`;
+      xml += `      <NroLinea>${nroLinea++}</NroLinea>\n`;
+      xml += `      <TipoDocumento>01</TipoDocumento>\n`;
+      xml += `      <NroFactura>${esc(r.purchase_doc || "")}</NroFactura>\n`;
+      xml += `      <FechaOperacion>${dateStr}</FechaOperacion>\n`;
+      xml += `      <TipoOperacion>1</TipoOperacion>\n`;
+      xml += `      <Rif>${esc("000000000")}</Rif>\n`;
+      xml += `      <RazonSocial>${esc(r.provider_name || "PROVEEDOR")}</RazonSocial>\n`;
+      xml += `      <MontoTotal>${totalCpa.toFixed(2)}</MontoTotal>\n`;
+      xml += `      <BaseImponible>${baseImp.toFixed(2)}</BaseImponible>\n`;
+      xml += `      <Alicuota>16.00</Alicuota>\n`;
+      xml += `      <IVA>${ivaCalc.toFixed(2)}</IVA>\n`;
+      xml += `    </Dato>\n`;
+    }
+
+    xml += `  </Detalles>\n`;
+    xml += `</LibroCompraVenta>`;
+
+    res.setHeader("Content-Type", "application/xml; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="libro_compras_${year}_${String(month).padStart(2, "0")}.xml"`);
+    res.send(xml);
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// GET /api/fiscal/libro-ventas/txt — generate SENIAT tab-separated Format 1 (Ventas)
+app.get("/api/fiscal/libro-ventas/txt", requireDataAuth, async (req, res) => {
+  try {
+    const tenantId = req.tenant_id;
+    const month = parseInt(req.query.month || String(new Date().getMonth() + 1));
+    const year = parseInt(req.query.year || String(new Date().getFullYear()));
+    const branch = req.query.branch || null;
+
+    const startDate = `${year}-${String(month).padStart(2, "0")}-01`;
+    const endDate = new Date(year, month, 0).toISOString().slice(0, 10);
+
+    let query = `
+      SELECT i.document_number, i.document_type, i.branch, i.created_at,
+             i.customer_name, i.customer_id, i.total_amount,
+             COALESCE(i.exchange_rate, 1) as exchange_rate
+      FROM public.incomes i
+      WHERE i.tenant_id = $1
+        AND i.created_at >= $2::date
+        AND i.created_at < ($3::date + INTERVAL '1 day')
+        AND i.type = 'Venta'
+    `;
+    const params = [tenantId, startDate, endDate];
+    let idx = 3;
+    if (branch) { idx++; query += ` AND i.branch = $${idx}`; params.push(branch); }
+    query += ` ORDER BY i.created_at ASC`;
+
+    const { rows } = await pool.query(query, params);
+    const { rows: tenants } = await pool.query("SELECT name, rif FROM public.tenants WHERE id = $1", [tenantId]);
+    const tenant = tenants[0] || { name: "Empresa", rif: "J-000000000-0" };
+
+    // Header line
+    let txt = `${tenant.name}\t${tenant.rif}\t${year}/${String(month).padStart(2, "0")}\n`;
+
+    // Data lines (Formato 1 - Libro de Ventas)
+    for (const r of rows) {
+      const total = parseFloat(r.total_amount) || 0;
+      const base = total / 1.16;
+      const iva = total - base;
+      const dateStr = new Date(r.created_at).toISOString().slice(0, 10);
+      const tipoDoc = (r.document_type || "").includes("Nota") ? "03" : "01";
+
+      txt += [
+        r.document_number || "",
+        dateStr,
+        tipoDoc,
+        "1",
+        r.customer_id || "",
+        r.customer_name || "",
+        r.document_number || "",
+        base.toFixed(2),
+        "16.00",
+        iva.toFixed(2),
+        total.toFixed(2),
+        "01",
+      ].join("\t") + "\n";
+    }
+
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="formato1_ventas_${year}_${String(month).padStart(2, "0")}.txt"`);
+    res.send(txt);
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// =============================================================================
+// Data Import Module (CSV/Excel upload for invoices, expenses, etc.)
+// =============================================================================
+const multer = require("multer");
+const XLSX = require("xlsx");
+
+const importStorage = multer.memoryStorage();
+const importUpload = multer({
+  storage: importStorage,
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB max
+  fileFilter: (_req, file, cb) => {
+    const allowed = [
+      "text/csv",
+      "application/vnd.ms-excel",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "text/plain",
+      "application/csv",
+    ];
+    const ext = (file.originalname || "").split(".").pop().toLowerCase();
+    if (allowed.includes(file.mimetype) || ["csv", "xlsx", "xls", "txt"].includes(ext)) {
+      cb(null, true);
+    } else {
+      cb(new Error("File type not allowed. Use CSV or Excel (.csv, .xlsx, .xls)"));
+    }
+  },
+});
+
+function parseUploadedFile(file) {
+  const ext = (file.originalname || "").split(".").pop().toLowerCase();
+  let rows = [];
+
+  if (ext === "csv" || ext === "txt") {
+    const content = file.buffer.toString("utf-8");
+    const lines = content.split(/\r?\n/).filter(l => l.trim());
+    if (lines.length === 0) return [];
+    const delimiter = lines[0].includes("\t") ? "\t" : ",";
+    const headers = lines[0].split(delimiter).map(h => h.trim().replace(/^"|"$/g, ""));
+    for (let i = 1; i < lines.length; i++) {
+      const vals = lines[i].split(delimiter).map(v => v.trim().replace(/^"|"$/g, ""));
+      const row = {};
+      headers.forEach((h, idx) => { row[h] = vals[idx] || ""; });
+      rows.push(row);
+    }
+  } else {
+    const wb = XLSX.read(file.buffer, { type: "buffer" });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    rows = XLSX.utils.sheet_to_json(ws, { defval: "" });
+  }
+
+  return rows;
+}
+
+// Column mapping presets for different import types
+const IMPORT_PRESETS = {
+  invoices: {
+    required: ["document_number", "document_type", "total_amount"],
+    mapping: {
+      "documento": "document_number",
+      "número": "document_number",
+      "numero": "document_number",
+      "nro": "document_number",
+      "nro_factura": "document_number",
+      "factura": "document_number",
+      "document_number": "document_number",
+      "tipo": "document_type",
+      "tipo_documento": "document_type",
+      "document_type": "document_type",
+      "cliente": "customer_name",
+      "nombre_cliente": "customer_name",
+      "customer_name": "customer_name",
+      "rif": "customer_id",
+      "cedula": "customer_id",
+      "customer_id": "customer_id",
+      "teléfono": "customer_phone",
+      "telefono": "customer_phone",
+      "phone": "customer_phone",
+      "customer_phone": "customer_phone",
+      "monto": "total_amount",
+      "total": "total_amount",
+      "total_amount": "total_amount",
+      "total_bs": "total_amount_bs",
+      "monto_bs": "total_amount_bs",
+      "descuento": "discount_usd",
+      "discount": "discount_usd",
+      "condición": "payment_condition",
+      "condicion": "payment_condition",
+      "payment_condition": "payment_condition",
+      "vendedor": "seller_name",
+      "seller": "seller_name",
+      "seller_name": "seller_name",
+      "sucursal": "branch",
+      "branch": "branch",
+      "fecha": "date",
+      "fecha_documento": "date",
+      "date": "date",
+    },
+  },
+  expenses: {
+    required: ["concept", "amount"],
+    mapping: {
+      "concepto": "concept",
+      "concept": "concept",
+      "descripción": "concept",
+      "descripcion": "concept",
+      "monto": "amount",
+      "amount": "amount",
+      "total": "amount",
+      "proveedor": "recipient_name",
+      "recipient": "recipient_name",
+      "recipient_name": "recipient_name",
+      "beneficiario": "recipient_name",
+      "tipo_pago": "payment_type",
+      "payment_type": "payment_type",
+      "forma_pago": "payment_type",
+      "sucursal": "branch",
+      "branch": "branch",
+      "fecha": "date",
+      "date": "date",
+      "monto_bs": "amount_bs",
+      "total_bs": "amount_bs",
+      "tasa": "exchange_rate",
+      "exchange_rate": "exchange_rate",
+    },
+  },
+};
+
+// POST /api/import/preview — Upload file and return parsed preview
+app.post("/api/import/preview", requireDataAuth, importUpload.single("file"), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ ok: false, error: "No file uploaded" });
+
+    const type = req.body.type || "invoices";
+    const preset = IMPORT_PRESETS[type];
+    if (!preset) return res.status(400).json({ ok: false, error: "Unknown import type. Use 'invoices' or 'expenses'" });
+
+    const rawRows = parseUploadedFile(req.file);
+    if (rawRows.length === 0) return res.status(400).json({ ok: false, error: "File is empty or has no data rows" });
+
+    // Auto-map columns
+    const mappedRows = rawRows.map(row => {
+      const mapped = {};
+      for (const [srcCol, val] of Object.entries(row)) {
+        const normalized = srcCol.toLowerCase().trim();
+        const target = preset.mapping[normalized] || normalized;
+        mapped[target] = val;
+      }
+      return mapped;
+    });
+
+    const headers = [...new Set(mappedRows.flatMap(r => Object.keys(r)))];
+
+    res.json({
+      ok: true,
+      filename: req.file.originalname,
+      total_rows: mappedRows.length,
+      headers,
+      rows: mappedRows.slice(0, 100), // preview first 100
+      type,
+      mapping: preset.mapping,
+      required_fields: preset.required,
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// POST /api/import/confirm — Import mapped rows into the database
+app.post("/api/import/confirm", requireDataAuth, async (req, res) => {
+  try {
+    const { type, rows, columnMap } = req.body || {};
+    if (!type || !rows || !Array.isArray(rows) || rows.length === 0) {
+      return res.status(400).json({ ok: false, error: "type and rows[] required" });
+    }
+
+    const tenantId = req.tenant_id;
+    let imported = 0;
+    let skipped = 0;
+    const errors = [];
+
+    if (type === "invoices") {
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        try {
+          const docNum = r.document_number || r.nro || "";
+          const docType = r.document_type || "Factura";
+          const amount = parseFloat(String(r.total_amount || r.amount || r.monto || "0").replace(/[^\d.-]/g, ""));
+          if (!docNum || isNaN(amount) || amount <= 0) { skipped++; continue; }
+
+          const cond = (r.payment_condition || "Contado").trim();
+          const validCond = ["Contado", "Inicial de Cashea", "Credito"].includes(cond) ? cond : "Contado";
+          const br = (r.branch || r.sucursal || "Boleita").trim();
+          const validBranch = ["Boleita", "Sabana Grande"].includes(br) ? br : "Boleita";
+          const docValid = ["Factura", "Recibo", "Nota de Entrega"].includes(docType) ? docType : "Factura";
+
+          // Check for duplicate document_number within same tenant
+          const { rows: existing } = await pool.query(
+            "SELECT id FROM public.incomes WHERE document_number = $1 AND tenant_id = $2 LIMIT 1",
+            [docNum, tenantId]
+          );
+          if (existing.length > 0) { skipped++; continue; }
+
+          // Insert income
+          const { rows: incomeRows } = await pool.query(
+            `INSERT INTO public.incomes (tenant_id, branch, document_type, document_number, payment_condition, customer_name, customer_id, customer_phone, total_amount, discount_usd, created_by_email)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+            [tenantId, validBranch, docValid, docNum, validCond,
+             r.customer_name || null, r.customer_id || null, r.customer_phone || null,
+             amount, parseFloat(String(r.discount_usd || "0").replace(/[^\d.-]/g, "")) || 0,
+             req.user.email]
+          );
+          imported++;
+        } catch (e2) {
+          skipped++;
+          errors.push({ row: i + 1, error: e2.message });
+        }
+      }
+    } else if (type === "expenses") {
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        try {
+          const concept = r.concept || r.description || "";
+          const amount = parseFloat(String(r.amount || r.total || r.monto || "0").replace(/[^\d.-]/g, ""));
+          if (!concept || isNaN(amount) || amount <= 0) { skipped++; continue; }
+
+          const br = (r.branch || r.sucursal || "Boleita").trim();
+          const validBranch = ["Boleita", "Sabana Grande"].includes(br) ? br : "Boleita";
+          const payType = (r.payment_type || "Efectivo $").trim();
+
+          // Find or create recipient
+          let recipientId = null;
+          const recipientName = r.recipient_name || r.proveedor || r.recipient || "Desconocido";
+          const { rows: existingR } = await pool.query(
+            "SELECT id FROM public.expense_recipients WHERE UPPER(name) = UPPER($1) AND tenant_id = $2 LIMIT 1",
+            [recipientName, tenantId]
+          );
+          if (existingR.length > 0) {
+            recipientId = existingR[0].id;
+          } else {
+            const { rows: newR } = await pool.query(
+              "INSERT INTO public.expense_recipients (tenant_id, type, name) VALUES ($1, 'Otro', $2) RETURNING id",
+              [tenantId, recipientName]
+            );
+            recipientId = newR[0].id;
+          }
+
+          const exRate = parseFloat(String(r.exchange_rate || r.tasa || "0").replace(/[^\d.-]/g, "")) || null;
+          const amountBs = r.amount_bs ? parseFloat(String(r.amount_bs).replace(/[^\d.-]/g, "")) : (exRate ? amount * exRate : null);
+
+          await pool.query(
+            `INSERT INTO public.expenses (tenant_id, branch, recipient_id, concept, payment_type, amount, exchange_rate, amount_bs)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [tenantId, validBranch, recipientId, concept, payType, amount, exRate, amountBs]
+          );
+          imported++;
+        } catch (e2) {
+          skipped++;
+          errors.push({ row: i + 1, error: e2.message });
+        }
+      }
+    } else {
+      return res.status(400).json({ ok: false, error: "Unknown type. Use 'invoices' or 'expenses'" });
+    }
+
+    res.json({ ok: true, imported, skipped, errors: errors.slice(0, 20) });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e?.message || e) });
   }

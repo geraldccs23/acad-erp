@@ -1,9 +1,9 @@
 // RG7 CRM — Evolution API Bridge
-// Recibe webhooks de Evolution API y los guarda en Supabase
+// Recibe webhooks de Evolution API y los guarda en PostgreSQL
 // Expone API para que el frontend envíe mensajes
 
 const express = require('express');
-const { createClient } = require('@supabase/supabase-js');
+const { Pool } = require('pg');
 require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
 
 const PORT = process.env.PORT || 3001;
@@ -11,12 +11,17 @@ const EVO_URL = process.env.EVOLUTION_API_URL?.replace(/\/+$/, '');
 const EVO_KEY = process.env.EVOLUTION_API_KEY;
 const CRM_KEY = process.env.CRM_API_KEY;
 
-// --------------- Supabase Admin ---------------
-const supabase = createClient(
-    process.env.SUPABASE_URL,
-    process.env.SUPABASE_SERVICE_KEY,
-    { auth: { autoRefreshToken: false, persistSession: false } }
-);
+// --------------- PostgreSQL Pool ---------------
+const pool = new Pool({
+  host: process.env.PGHOST || 'localhost',
+  port: Number(process.env.PGPORT || 5432),
+  database: process.env.PGDATABASE || 'tdp_main',
+  user: process.env.PGUSER || 'tdp_admin',
+  password: process.env.PGPASSWORD || '',
+  max: 10,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
+});
 
 // --------------- Express ---------------
 const app = express();
@@ -77,7 +82,7 @@ function cleanJid(jid) {
     return jid.replace(/@s\.whatsapp\.net$/, '').replace(/@g\.us$/, '');
 }
 
-// ======================= WEBHOOK: Evolution → Supabase =======================
+// ======================= WEBHOOK: Evolution → PostgreSQL =======================
 app.post('/webhook', async (req, res) => {
     try {
         const { event, instance, data } = req.body;
@@ -91,7 +96,7 @@ app.post('/webhook', async (req, res) => {
         // ---- Connection update ----
         if (event === 'CONNECTION_UPDATE') {
             const state = data?.state || 'disconnected';
-            await supabase.from('wa_instances').update({ connection_status: state }).eq('instance_name', instance);
+            await pool.query('UPDATE public.wa_instances SET connection_status = $1 WHERE instance_name = $2', [state, instance]);
             return res.json({ ok: true });
         }
 
@@ -99,7 +104,7 @@ app.post('/webhook', async (req, res) => {
         if (event === 'QRCODE_UPDATED') {
             const qr = data?.qrcode || null;
             if (qr) {
-                await supabase.from('wa_instances').update({ qr_code: qr, connection_status: 'connecting' }).eq('instance_name', instance);
+                await pool.query('UPDATE public.wa_instances SET qr_code = $1, connection_status = $2 WHERE instance_name = $3', [qr, 'connecting', instance]);
             }
             return res.json({ ok: true });
         }
@@ -108,7 +113,7 @@ app.post('/webhook', async (req, res) => {
         if (event === 'MESSAGES_UPSERT' && Array.isArray(data)) {
             for (const msgData of data) {
                 const key = msgData.key;
-                if (!key || key.remoteJid?.includes('@g.us')) continue; // skip groups
+                if (!key || key.remoteJid?.includes('@g.us')) continue;
 
                 const remoteJid = key.remoteJid;
                 const fromMe = key.fromMe || false;
@@ -126,89 +131,64 @@ app.post('/webhook', async (req, res) => {
                 if (!phoneNumber) continue;
 
                 // 1. Find instance
-                const { data: instData } = await supabase
-                    .from('wa_instances')
-                    .select('id')
-                    .eq('instance_name', instance)
-                    .maybeSingle();
+                const instResult = await pool.query('SELECT id FROM public.wa_instances WHERE instance_name = $1 LIMIT 1', [instance]);
+                const instId = instResult.rows[0]?.id || null;
 
                 // 2. Find or create customer by phone
                 let customerId = null;
-                const { data: existingCust } = await supabase
-                    .from('customers')
-                    .select('id, name')
-                    .or(`phone.eq.${phoneNumber},phone.eq.${phoneNumber.replace(/^58/, '0')}`)
-                    .maybeSingle();
+                const phoneVariants = [phoneNumber, phoneNumber.replace(/^58/, '0')];
+                const custResult = await pool.query(
+                    'SELECT id, name FROM public.customers WHERE phone = ANY($1) LIMIT 1',
+                    [phoneVariants]
+                );
 
-                if (existingCust) {
-                    customerId = existingCust.id;
+                if (custResult.rows.length > 0) {
+                    customerId = custResult.rows[0].id;
                 } else if (pushName && !fromMe) {
-                    // Auto-create customer for incoming messages
-                    const { data: newCust } = await supabase
-                        .from('customers')
-                        .insert([{ id: phoneNumber, name: pushName, phone: phoneNumber }])
-                        .select()
-                        .single();
-                    if (newCust) customerId = newCust.id;
+                    const newCust = await pool.query(
+                        'INSERT INTO public.customers (id, name, phone) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING RETURNING id',
+                        [phoneNumber, pushName, phoneNumber]
+                    );
+                    if (newCust.rows.length > 0) customerId = newCust.rows[0].id;
+                    else customerId = phoneNumber;
                 }
 
                 // 3. Find or create conversation
                 let convId;
-                const { data: existingConv } = await supabase
-                    .from('wa_conversations')
-                    .select('id')
-                    .eq('remote_jid', remoteJid)
-                    .maybeSingle();
+                const convResult = await pool.query('SELECT id FROM public.wa_conversations WHERE remote_jid = $1 LIMIT 1', [remoteJid]);
 
-                if (existingConv) {
-                    convId = existingConv.id;
+                if (convResult.rows.length > 0) {
+                    convId = convResult.rows[0].id;
                 } else {
-                    const { data: newConv } = await supabase
-                        .from('wa_conversations')
-                        .insert([{
-                            instance_id: instData?.id || null,
-                            remote_jid: remoteJid,
-                            customer_id: customerId,
-                            customer_name: pushName || phoneNumber,
-                            customer_phone: phoneNumber,
-                            status: 'active',
-                            last_message_at: timestamp,
-                            last_message_preview: text || '[Media]',
-                            unread_count: fromMe ? 0 : 1
-                        }])
-                        .select()
-                        .single();
-                    if (newConv) convId = newConv.id;
+                    const newConv = await pool.query(
+                        `INSERT INTO public.wa_conversations (instance_id, remote_jid, customer_id, customer_name, customer_phone, status, last_message_at, last_message_preview, unread_count)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+                        [instId, remoteJid, customerId, pushName || phoneNumber, phoneNumber, 'active', timestamp, text || '[Media]', fromMe ? 0 : 1]
+                    );
+                    if (newConv.rows.length > 0) convId = newConv.rows[0].id;
                 }
 
                 if (!convId) continue;
 
                 // 4. Insert message
-                await supabase.from('wa_messages').insert([{
-                    conversation_id: convId,
-                    wa_message_id: waMessageId,
-                    from_me: fromMe,
-                    message_type: msgType,
-                    content: text,
-                    media_url: mediaUrl,
-                    mimetype: mimetype,
-                    timestamp,
-                }]);
+                await pool.query(
+                    `INSERT INTO public.wa_messages (conversation_id, wa_message_id, from_me, message_type, content, media_url, mimetype, timestamp)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+                    [convId, waMessageId, fromMe, msgType, text, mediaUrl, mimetype, timestamp]
+                );
 
                 // 5. Update conversation metadata
-                const convUpdates = {
-                    last_message_at: timestamp,
-                    last_message_preview: text || '[Media]',
-                };
                 if (!fromMe) {
-                    const { data: curConv } = await supabase
-                        .from('wa_conversations')
-                        .select('unread_count')
-                        .eq('id', convId)
-                        .maybeSingle();
-                    convUpdates.unread_count = (curConv?.unread_count || 0) + 1;
+                    await pool.query(
+                        `UPDATE public.wa_conversations SET last_message_at = $1, last_message_preview = $2, unread_count = unread_count + 1 WHERE id = $3`,
+                        [timestamp, text || '[Media]', convId]
+                    );
+                } else {
+                    await pool.query(
+                        `UPDATE public.wa_conversations SET last_message_at = $1, last_message_preview = $2 WHERE id = $3`,
+                        [timestamp, text || '[Media]', convId]
+                    );
                 }
-                await supabase.from('wa_conversations').update(convUpdates).eq('id', convId);
             }
             return res.json({ ok: true });
         }
@@ -244,26 +224,20 @@ app.post('/api/send', requireCrmAuth, async (req, res) => {
 
         // Save sent message to DB
         const remoteJid = `${number}@s.whatsapp.net`;
-        const { data: conv } = await supabase
-            .from('wa_conversations')
-            .select('id')
-            .eq('remote_jid', remoteJid)
-            .maybeSingle();
+        const convResult = await pool.query('SELECT id FROM public.wa_conversations WHERE remote_jid = $1 LIMIT 1', [remoteJid]);
+        const conv = convResult.rows[0];
 
         if (conv) {
-            await supabase.from('wa_messages').insert([{
-                conversation_id: conv.id,
-                wa_message_id: evoData?.key?.id || null,
-                from_me: true,
-                message_type: 'text',
-                content: text,
-                timestamp: new Date().toISOString()
-            }]);
+            await pool.query(
+                `INSERT INTO public.wa_messages (conversation_id, wa_message_id, from_me, message_type, content, timestamp)
+                 VALUES ($1, $2, true, 'text', $3, NOW())`,
+                [conv.id, evoData?.key?.id || null, text]
+            );
 
-            await supabase
-                .from('wa_conversations')
-                .update({ last_message_at: new Date().toISOString(), last_message_preview: text })
-                .eq('id', conv.id);
+            await pool.query(
+                'UPDATE public.wa_conversations SET last_message_at = NOW(), last_message_preview = $1 WHERE id = $2',
+                [text, conv.id]
+            );
         }
 
         res.json({ ok: true, data: evoData });
@@ -352,16 +326,13 @@ app.post('/api/instances/create', requireCrmAuth, async (req, res) => {
         const evoData = await evoRes.json();
 
         // Save to local DB
-        const { data: inst } = await supabase.from('wa_instances').insert([{
-            seller_id: sellerId || null,
-            instance_name: instanceName,
-            phone_number: '',
-            apikey: evoData?.hash?.apikey || '',
-            connection_status: 'connecting',
-            qr_code: null
-        }]).select().single();
+        const instResult = await pool.query(
+            `INSERT INTO public.wa_instances (seller_id, instance_name, phone_number, apikey, connection_status, qr_code)
+             VALUES ($1, $2, '', $3, 'connecting', NULL) RETURNING *`,
+            [sellerId || null, instanceName, evoData?.hash?.apikey || '']
+        );
 
-        res.json({ ok: true, data: { evolution: evoData, local: inst } });
+        res.json({ ok: true, data: { evolution: evoData, local: instResult.rows[0] } });
     } catch (err) {
         console.error('[CREATE INSTANCE ERROR]', err);
         res.status(500).json({ ok: false, error: err.message });

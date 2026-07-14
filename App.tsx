@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
-import { CoreProvider } from "./core/context/CoreContext";
 import { useCore } from "./core/context/useCore";
+import { TenantSelector } from "./core/components/TenantSelector";
 import {
   Database,
   Menu,
@@ -41,6 +41,8 @@ import { SalesDashboard } from "./pages/SalesDashboard";
 import { DeliveryDashboard } from "./pages/DeliveryDashboard";
 import { SellerPerformance } from "./pages/SellerPerformance";
 import { BankHistory } from "./pages/BankHistory";
+import { BankStatementUpload } from "./pages/BankStatementUpload";
+import { Conciliation } from "./pages/Conciliation";
 import { AttendanceMark } from "./pages/AttendanceMark";
 import { AttendanceAdmin } from "./pages/AttendanceAdmin";
 import { AttendanceQR } from "./pages/AttendanceQR";
@@ -64,6 +66,8 @@ import { Ingredients } from "./pages/Ingredients";
 import { Recipes } from "./pages/Recipes";
 import { Users as UsersPage } from "./pages/Users";
 import { InventoryProducts } from "./pages/InventoryProducts";
+import { DataImport } from "./pages/DataImport";
+import { SeniatDeclaration } from "./pages/SeniatDeclaration";
 
 type View =
   | "dashboard"
@@ -113,7 +117,9 @@ type View =
   | "ingredients"
   | "recipes"
   | "users"
-  | "inventory_products";
+  | "inventory_products"
+  | "data_import"
+  | "seniat_declaration";
 export type Role =
   | "director"
   | "supervisor"
@@ -170,6 +176,8 @@ const rolePermissions: Record<Role, View[]> = {
     "integrations",
     "intercompany",
     "inventory_dashboard",
+    "data_import",
+    "seniat_declaration",
   ],
   supervisor: [
     "inventory",
@@ -356,6 +364,8 @@ const rolePermissions: Record<Role, View[]> = {
     "integrations",
     "intercompany",
     "inventory_dashboard",
+    "data_import",
+    "seniat_declaration",
   ],
   cocina: [
     "kitchen_panel",
@@ -385,7 +395,7 @@ const defaultViews: Record<Role, View> = {
 };
 
 export default function App() {
-  const { user: session, setUser: setSession } = useCore();
+  const { user: session, setUser: setSession, tenants, setTenants, currentTenant, setCurrentTenant } = useCore();
   const [userRole, setUserRole] = useState<Role | null>(null);
   const [permissions, setPermissions] = useState<any>(null);
   const [activeView, setActiveView] = useState<View>("dashboard_restaurant");
@@ -448,6 +458,13 @@ export default function App() {
     auth.getSession().then(({ data: { session } }) => {
       setSession(session);
       setPermissions(session?.user?.permissions || null);
+      if (session?.tenants) {
+        setTenants(session.tenants);
+        // Auto-select if only one tenant and none selected
+        if (session.tenants.length === 1 && !currentTenant) {
+          setCurrentTenant(session.tenants[0]);
+        }
+      }
       if (session?.user?.role) {
         fetchUserRole(null, "", session.user.role);
       } else if (session?.user?.id) {
@@ -460,6 +477,9 @@ export default function App() {
     } = auth.onAuthStateChange((_event, session) => {
       setSession(session);
       setPermissions(session?.user?.permissions || null);
+      if (session?.tenants) {
+        setTenants(session.tenants);
+      }
       if (session?.user?.role) {
         fetchUserRole(null, "", session.user.role);
       } else if (session?.user?.id) {
@@ -520,6 +540,15 @@ export default function App() {
     return <Login />;
   }
 
+  // If user has multiple tenants and none selected, show tenant selector
+  if (tenants.length > 1 && !currentTenant) {
+    return (
+      <div className="flex h-screen w-full flex-col items-center justify-center bg-gray-50">
+        <TenantSelector />
+      </div>
+    );
+  }
+
   if (!userRole) {
     return (
       <div className="flex h-screen w-full flex-col items-center justify-center bg-gray-50 gap-4">
@@ -544,8 +573,8 @@ export default function App() {
     : false;
 
   return (
-    <CoreProvider>
-      <CoreLayout
+    <>
+    <CoreLayout
         isSidebarOpen={isSidebarOpen}
         onCloseSidebar={() => setIsSidebarOpen(false)}
         sidebar={
@@ -732,6 +761,8 @@ export default function App() {
                 />
               )}
               {activeView === "bank_history" && <BankHistory />}
+              {activeView === "bank_statement_import" && <BankStatementUpload />}
+              {activeView === "conciliation" && <Conciliation />}
               {activeView === "attendance_mark" && <AttendanceMark />}
               {activeView === "attendance_admin" && <AttendanceAdmin />}
               {activeView === "attendance_qr" && <AttendanceQR />}
@@ -764,6 +795,8 @@ export default function App() {
               {activeView === "recipes" && <Recipes />}
               {activeView === "users" && <UsersPage />}
               {activeView === "inventory_products" && <InventoryProducts />}
+              {activeView === "data_import" && <DataImport />}
+              {activeView === "seniat_declaration" && <SeniatDeclaration />}
             </>
           )}
       </CoreLayout>
@@ -820,6 +853,6 @@ export default function App() {
           </div>
         </div>
       )}
-    </CoreProvider>
+    </>
   );
 }

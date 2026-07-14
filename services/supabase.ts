@@ -1,72 +1,106 @@
-import { createClient } from '@supabase/supabase-js';
+// supabase.ts — Wrapper that redirects all data calls to the Express backend via apiClient.
+// This maintains backward compatibility with all existing `supabase.from()` calls
+// while routing everything through PostgreSQL directly.
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+import { api } from './apiClient';
+
+const API_URL = import.meta.env.VITE_API_URL || window.location.origin;
+const TOKEN_KEY = 'tdp_core_auth_token';
+
+async function apiRequest(path: string, options?: RequestInit) {
+  try {
+    const token = localStorage.getItem(TOKEN_KEY) || '';
+    const res = await fetch(`${API_URL}${path}`, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`,
+        ...options?.headers,
+      },
+    });
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
 
 function mockSubscription() {
   return { unsubscribe: () => {} };
 }
 
-const DISABLED_ERR = new Error('Supabase disabled');
-
-class MockQueryBuilder {
-  then(resolve: any, _reject?: any) {
-    return Promise.resolve({ data: [], error: null, count: 0 }).then(resolve);
-  }
-  select(_cols: string, _opts?: any) { return this; }
-  eq(_col: string, _val: any) { return this; }
-  neq(_col: string, _val: any) { return this; }
-  in(_col: string, _vals: any[]) { return this; }
-  gt(_col: string, _val: any) { return this; }
-  gte(_col: string, _val: any) { return this; }
-  lt(_col: string, _val: any) { return this; }
-  lte(_col: string, _val: any) { return this; }
-  ilike(_col: string, _pattern: string) { return this; }
-  not(_col: string, _op: string, _val: any) { return this; }
-  is(_col: string, _val: any) { return this; }
-  contains(_col: string, _val: any) { return this; }
-  containedBy(_col: string, _val: any) { return this; }
-  overlaps(_col: string, _vals: any[]) { return this; }
-  textSearch(_col: string, _query: string, _opts?: any) { return this; }
-  filter(_col: string, _op: string, _val: any) { return this; }
-  match(_query: Record<string, any>) { return this; }
-  order(_col: string, _opts?: any) { return this; }
-  range(_start: number, _end: number) { return this; }
-  limit(_n: number) { return this; }
-  offset(_n: number) { return this; }
-  single() { return this; }
-  maybeSingle() { return this; }
-}
-
-const mockSupabase = {
+export const supabase = {
   auth: {
-    getSession: async () => ({ data: { session: null }, error: null }),
-    getUser: async () => ({ data: { user: null }, error: null }),
-    signOut: async () => ({ error: null }),
-    signInWithPassword: async () => ({ data: { user: null, session: null }, error: DISABLED_ERR }),
-    onAuthStateChange: (_cb: any) => ({ data: { subscription: mockSubscription() } }),
+    getSession: async () => {
+      const token = localStorage.getItem(TOKEN_KEY);
+      if (!token) return { data: { session: null }, error: null };
+      const json = await apiRequest('/api/auth/session');
+      if (json?.ok && json.user) {
+        return { data: { session: { user: json.user, access_token: token } }, error: null };
+      }
+      localStorage.removeItem(TOKEN_KEY);
+      return { data: { session: null }, error: null };
+    },
+
+    getUser: async () => {
+      const token = localStorage.getItem(TOKEN_KEY);
+      if (!token) return { data: { user: null }, error: null };
+      const json = await apiRequest('/api/auth/session');
+      if (json?.ok && json.user) {
+        return { data: { user: json.user }, error: null };
+      }
+      return { data: { user: null }, error: null };
+    },
+
+    signOut: async () => {
+      localStorage.removeItem(TOKEN_KEY);
+      return { error: null };
+    },
+
+    signInWithPassword: async ({ email, password }: { email: string; password: string }) => {
+      const json = await apiRequest('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      });
+      if (json?.ok && json.token) {
+        localStorage.setItem(TOKEN_KEY, json.token);
+        return { data: { user: json.user, session: { user: json.user, access_token: json.token } }, error: null };
+      }
+      return { data: { user: null, session: null }, error: new Error(json?.error || 'Login failed') };
+    },
+
+    onAuthStateChange: (_cb: any) => {
+      return { data: { subscription: mockSubscription() } };
+    },
   },
-  from: (_table: string) => new MockQueryBuilder(),
+
+  from: (table: string) => api.from(table),
+
   storage: {
     from: (_bucket: string) => ({
-      upload: async () => ({ data: null, error: DISABLED_ERR }),
+      upload: async () => ({ data: null, error: new Error('Storage disabled') }),
       getPublicUrl: (_path: string) => ({ data: { publicUrl: '' } }),
       list: async () => ({ data: [], error: null }),
       remove: async () => ({ data: null, error: null }),
     }),
   },
+
   channel: (_name: string) => ({
-    on: (_type: string, _filter: any, _cb: any) => ({ subscribe: () => 'mock', unsubscribe: () => {} }),
+    on: (_type: string, _filter: any, _cb: any) => ({
+      on: (_t: string, _f: any, _c: any) => ({
+        subscribe: () => 'mock',
+        unsubscribe: () => {},
+      }),
+      subscribe: () => 'mock',
+      unsubscribe: () => {},
+    }),
     subscribe: (_cb?: any) => 'mock',
     unsubscribe: () => {},
   }),
+
   removeChannel: (_ch: any) => {},
-  rpc: (_fn: string, _params?: any) => ({ data: null, error: DISABLED_ERR }),
+
+  rpc: async (_fn: string, _params?: any) => ({
+    data: null,
+    error: new Error('RPC not supported — use Express endpoints'),
+  }),
 };
-
-const hasSupabase = !!(supabaseUrl && supabaseAnonKey);
-const instance = hasSupabase
-  ? createClient(supabaseUrl, supabaseAnonKey)
-  : (console.warn('[supabase] VITE_SUPABASE_URL o VITE_SUPABASE_ANON_KEY no definidas — usando mock'), mockSupabase);
-
-export const supabase = instance;

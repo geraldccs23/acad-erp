@@ -1,4 +1,5 @@
-import { supabase } from './supabase';
+// auth.ts — 100% JWT authentication via Express backend.
+// No Supabase dependency.
 
 const API_URL = import.meta.env.VITE_API_URL || window.location.origin;
 const TOKEN_KEY = 'tdp_core_auth_token';
@@ -36,55 +37,51 @@ async function apiRequest(path: string, options?: RequestInit) {
 }
 
 async function login(email: string, password: string) {
-  if (API_URL) {
-    const json = await apiRequest('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ email, password }),
-    });
-    if (json?.ok && json.token) {
-      setToken(json.token);
-      const session = { user: json.user, access_token: json.token };
-      notify('SIGNED_IN', session);
-      return { data: { user: json.user, session }, error: null };
+  const json = await apiRequest('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+  });
+  if (json?.ok && json.token) {
+    setToken(json.token);
+    if (json.tenants?.length === 1) {
+      localStorage.setItem('tdp_core_tenant_id', json.tenants[0].id);
     }
-    if (json && !json.ok && json.error !== 'invalid credentials') {
-      return { data: null, error: new Error(json.error) };
-    }
+    const session = { user: json.user, access_token: json.token, tenants: json.tenants || [] };
+    notify('SIGNED_IN', session);
+    return { data: { user: json.user, session }, error: null };
   }
-  const result = await supabase.auth.signInWithPassword({ email, password });
-  if (result.data?.session) notify('SIGNED_IN', result.data.session);
-  return result;
+  return { data: null, error: new Error(json?.error || 'Credenciales inválidas') };
 }
 
 async function getSession() {
-  if (API_URL) {
-    const token = getToken();
-    if (token) {
-      const json = await apiRequest('/api/auth/session', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (json?.ok && json.user) {
-        return { data: { session: { user: json.user, access_token: token } }, error: null };
-      }
-      clearToken();
-    }
+  const token = getToken();
+  if (!token) return { data: { session: null }, error: null };
+  const json = await apiRequest('/api/auth/session', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (json?.ok && json.user) {
+    // Fetch tenants
+    const tenantsJson = await apiRequest('/api/tenants', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const tenants = tenantsJson?.tenants || [];
+    return { data: { session: { user: json.user, access_token: token, tenants } }, error: null };
   }
-  const result = await supabase.auth.getSession();
-  if (result.data?.session) return result;
+  clearToken();
   return { data: { session: null }, error: null };
 }
 
 async function signOut() {
   const token = getToken();
   clearToken();
+  localStorage.removeItem('tdp_core_tenant_id');
   notify('SIGNED_OUT', null);
-  if (API_URL && token) {
+  if (token) {
     apiRequest('/api/auth/logout', {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     }).catch(() => {});
   }
-  await supabase.auth.signOut().catch(() => {});
   return { error: null };
 }
 
@@ -97,7 +94,6 @@ function onAuthStateChange(cb: (event: string, session: any) => void) {
     }
   };
   window.addEventListener('storage', handler);
-  const sub = supabase.auth.onAuthStateChange(cb);
   return {
     data: {
       subscription: {
@@ -105,7 +101,6 @@ function onAuthStateChange(cb: (event: string, session: any) => void) {
           const idx = listeners.indexOf(cb);
           if (idx >= 0) listeners.splice(idx, 1);
           window.removeEventListener('storage', handler);
-          sub.data.subscription.unsubscribe();
         },
       },
     },

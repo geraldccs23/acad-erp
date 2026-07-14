@@ -1,7 +1,7 @@
 {
   "name": "rg7-crm-evolution",
-  "version": "1.0.0",
-  "description": "CRM WhatsApp bridge — Evolution API ↔ Supabase",
+  "version": "1.1.0",
+  "description": "CRM WhatsApp bridge — Evolution API ↔ PostgreSQL",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
@@ -9,7 +9,7 @@
   },
   "dependencies": {
     "express": "^4.21.0",
-    "@supabase/supabase-js": "^2.45.0",
+    "pg": "^8.21.0",
     "dotenv": "^16.4.5"
   }
 }

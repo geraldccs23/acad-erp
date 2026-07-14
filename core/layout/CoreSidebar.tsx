@@ -29,6 +29,8 @@ import {
   DollarSign,
   Database,
   Clock,
+  FileSpreadsheet,
+  Link2,
 } from "lucide-react";
 import { Config } from "../../config";
 import { getEnabledModules } from "../modules/ModuleLoader";
@@ -376,6 +378,34 @@ export default function CoreSidebar({
             userPermissions={permissions}
           />
           )}
+          {isModuleEnabled('settings') && (
+          <NavItem
+            icon={Database}
+            label="Importar Datos"
+            view="data_import"
+            activeView={activeView}
+            isOpen={isSidebarOpen || window.innerWidth < 768}
+            onClick={onSetView}
+            allowedRoles={["director", "admin", "supervisor", "supervisor_compras"]}
+            userRole={userRole}
+            perm="settings.view"
+            userPermissions={permissions}
+          />
+          )}
+          {isModuleEnabled('settings') && (
+          <NavItem
+            icon={ScrollText}
+            label="Declaracion SENIAT"
+            view="seniat_declaration"
+            activeView={activeView}
+            isOpen={isSidebarOpen || window.innerWidth < 768}
+            onClick={onSetView}
+            allowedRoles={["director", "admin", "supervisor"]}
+            userRole={userRole}
+            perm="settings.view"
+            userPermissions={permissions}
+          />
+          )}
           </>
         )}
 
@@ -627,6 +657,30 @@ export default function CoreSidebar({
           icon={HistoryIcon}
           label="Historial Bancos"
           view="bank_history"
+          activeView={activeView}
+          isOpen={isSidebarOpen || window.innerWidth < 768}
+          onClick={onSetView}
+          allowedRoles={["director", "supervisor", "administrador"]}
+          userRole={userRole}
+        />
+        )}
+        {isModuleEnabled('accounting') && (
+        <NavItem
+          icon={FileSpreadsheet}
+          label="Extracto Bancario"
+          view="bank_statement_import"
+          activeView={activeView}
+          isOpen={isSidebarOpen || window.innerWidth < 768}
+          onClick={onSetView}
+          allowedRoles={["director", "supervisor", "administrador"]}
+          userRole={userRole}
+        />
+        )}
+        {isModuleEnabled('accounting') && (
+        <NavItem
+          icon={Link2}
+          label="Conciliación"
+          view="conciliation"
           activeView={activeView}
           isOpen={isSidebarOpen || window.innerWidth < 768}
           onClick={onSetView}
